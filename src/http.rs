@@ -52,9 +52,9 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
-        411 => "Length Required",
         415 => "Unsupported Media Type",
         417 => "Expectation Failed",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -133,8 +133,8 @@ fn connection(stream: TcpStream, peer: SocketAddr, port: u16, handler: &Handler)
                 Ok(n) => body.left = Left::Bytes(n),
                 Err(_) => return send(&mut out, &Response::error(400), false, false),
             },
-            (None, None) if request.method != "POST" => {}
-            (None, None) => return send(&mut out, &Response::error(411), false, false),
+            // No body (RFC 9112, 6.3). Browsers send a form without fields like this.
+            (None, None) => {}
             _ => return send(&mut out, &Response::error(400), false, false),
         }
         match request.header("expect") {

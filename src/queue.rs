@@ -2,6 +2,7 @@
 //! are still there after a power cut. The file is deleted when its printing
 //! starts: a job that was half printed is not printed again.
 
+use crate::firmware;
 use crate::gutenprint::{self, Settings};
 use crate::raster::Raster;
 use crate::usb::{self, State as Port, Usb};
@@ -22,6 +23,9 @@ const MAX_BYTES: u64 = 2 << 30;
 const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(300);
 /// After a cancel: how long the printer may take no data before we give up.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The printer may not answer while it starts.
+const FIRMWARE_TRIES: u32 = 3;
 
 /// The numbers are IPP's.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +96,7 @@ struct Inner {
     last_id: i32,
     printer: Printer,
     changed: When,
+    firmware: Option<String>,
 }
 
 /// Where the printer's commands go.
@@ -141,7 +146,7 @@ impl Queue {
         }
         jobs.sort_by_key(|j| j.id);
         let last_id = jobs.last().map_or(0, |j| j.id).max(last_id);
-        let inner = Inner { jobs: jobs.into(), last_id, printer: Printer::Fine, changed: now };
+        let inner = Inner { jobs: jobs.into(), last_id, printer: Printer::Fine, changed: now, firmware: None };
         let queue = Arc::new(Queue {
             dir,
             target,
@@ -282,6 +287,16 @@ impl Queue {
         self.lock().jobs.iter().find(|j| j.id == id).cloned()
     }
 
+    /// How many jobs there were since /data was made.
+    pub fn count(&self) -> i32 {
+        self.lock().last_id
+    }
+
+    /// The printer's firmware version, when it is on and has said it.
+    pub fn firmware(&self) -> Option<String> {
+        self.lock().firmware.clone()
+    }
+
     /// The printer now, and since when.
     pub fn printer(&self) -> (Printer, When) {
         let busy = self.lock().jobs.iter().any(|j| j.state == JobState::Printing);
@@ -324,8 +339,10 @@ impl Queue {
 
     /// The print thread: one job after the other.
     fn run(self: Arc<Self>) {
+        let mut asked = (None, 0);
         loop {
-            let id = self.next();
+            self.ask_firmware(&mut asked);
+            let Some(id) = self.next() else { continue };
             // The job stays in the queue until the printer is there.
             let path = match &self.target {
                 Target::Folder(_) => None,
@@ -375,22 +392,45 @@ impl Queue {
         }
     }
 
-    /// Waits for a job that can be printed.
-    fn next(&self) -> i32 {
-        let mut q = self.lock();
-        loop {
-            let now = self.now();
-            for j in &mut q.jobs {
-                let age = Duration::from_secs((now.up - j.created.up).max(0) as u64);
-                if j.state == JobState::Incoming && !j.receiving && age > DOCUMENT_TIMEOUT {
-                    j.end(JobState::Aborted, "the document did not arrive", now);
-                }
-            }
-            if let Some(j) = q.jobs.iter().find(|j| j.state == JobState::Pending) {
-                return j.id;
-            }
-            q = self.wake.wait_timeout(q, Duration::from_secs(60)).unwrap_or_else(|e| e.into_inner()).0;
+    /// Asks once each time the printer is connected or turned on (its /dev file is then a
+    /// new one). Done by the print thread between jobs, so nothing else uses the printer.
+    fn ask_firmware(&self, asked: &mut (Option<PathBuf>, u32)) {
+        let Target::Usb = self.target else { return };
+        let path = usb::find();
+        if asked.0 != path {
+            *asked = (path, 0);
+            self.lock().firmware = None;
         }
+        let Some(path) = &asked.0 else { return };
+        {
+            let q = self.lock();
+            let waiting = q.jobs.iter().any(|j| j.state == JobState::Pending);
+            if q.firmware.is_some() || waiting || asked.1 == FIRMWARE_TRIES {
+                return;
+            }
+        }
+        asked.1 += 1;
+        match firmware::version(path) {
+            Ok(v) => self.lock().firmware = Some(v),
+            Err(e) => crate::log!("can't read the firmware version: {e}"),
+        }
+    }
+
+    /// Waits for a job that can be printed. None: look again.
+    fn next(&self) -> Option<i32> {
+        let mut q = self.lock();
+        let now = self.now();
+        for j in &mut q.jobs {
+            let age = Duration::from_secs((now.up - j.created.up).max(0) as u64);
+            if j.state == JobState::Incoming && !j.receiving && age > DOCUMENT_TIMEOUT {
+                j.end(JobState::Aborted, "the document did not arrive", now);
+            }
+        }
+        if let Some(j) = q.jobs.iter().find(|j| j.state == JobState::Pending) {
+            return Some(j.id);
+        }
+        drop(self.wake.wait_timeout(q, Duration::from_secs(30)));
+        None
     }
 
     fn edit(&self, id: i32, change: impl FnOnce(&mut Job)) -> Option<Job> {
