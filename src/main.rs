@@ -1,5 +1,6 @@
 //! Print server for one Epson L130.
 
+mod firmware;
 mod gutenprint;
 mod http;
 mod ipp;

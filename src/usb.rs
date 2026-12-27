@@ -13,6 +13,7 @@ const VENDOR: &str = "04b8";
 const PRODUCT: &str = "007c";
 const INTERFACE: u32 = 0;
 const OUT: u8 = 4;
+const IN: u8 = 0x83;
 
 /// struct usbdevfs_urb
 #[repr(C)]
@@ -43,6 +44,15 @@ struct Control {
     data: *mut u8,
 }
 
+/// struct usbdevfs_bulktransfer
+#[repr(C)]
+struct Bulk {
+    endpoint: u32,
+    length: u32,
+    timeout: u32,
+    data: *mut u8,
+}
+
 #[repr(C)]
 struct PollFd {
     fd: i32,
@@ -56,6 +66,7 @@ extern "C" {
 }
 
 const CONTROL: u32 = 0xC018_5500;
+const TRANSFER: u32 = 0xC018_5502;
 const SUBMIT: u32 = 0x8038_550A;
 const DISCARD: u32 = 0x0000_550B;
 const REAP: u32 = 0x4008_550C;
@@ -152,6 +163,23 @@ impl Usb {
             data: data.as_mut_ptr(),
         };
         self.call(CONTROL, &mut c)
+    }
+
+    /// Short messages (firmware.rs). Returns the number of bytes.
+    pub fn bulk_out(&self, data: &mut [u8]) -> io::Result<usize> {
+        self.bulk(OUT, data, 3000)
+    }
+    pub fn bulk_in(&self, data: &mut [u8], milliseconds: u32) -> io::Result<usize> {
+        self.bulk(IN, data, milliseconds)
+    }
+    fn bulk(&self, endpoint: u8, data: &mut [u8], timeout: u32) -> io::Result<usize> {
+        let mut b = Bulk {
+            endpoint: endpoint.into(),
+            length: data.len() as u32,
+            timeout,
+            data: data.as_mut_ptr(),
+        };
+        Ok(self.call(TRANSFER, &mut b)? as usize)
     }
 
     /// The printer class's "get port status", as the kernel's usblp.c uses it.

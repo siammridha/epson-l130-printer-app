@@ -145,9 +145,11 @@ fn details(app: &App) -> String {
     let (serial, usb) = usb::details().map_or(("Printer is off".into(), "Not connected".into()), |(s, mbit)| {
         (escape(&s), format!("Connected ({} Mbit/s)", escape(&mbit)))
     });
+    let firmware = app.queue.firmware().unwrap_or("Not known".into());
     [
         ("Model", "Epson L130"),
         ("Serial number", &serial),
+        ("Firmware version", &firmware),
         ("USB", &usb),
         ("Inks", "Black, cyan, magenta, yellow"),
         ("Largest paper", "Legal, A4"),
