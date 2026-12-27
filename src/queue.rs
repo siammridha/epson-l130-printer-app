@@ -282,6 +282,11 @@ impl Queue {
         self.lock().jobs.iter().find(|j| j.id == id).cloned()
     }
 
+    /// How many jobs there were since /data was made.
+    pub fn count(&self) -> i32 {
+        self.lock().last_id
+    }
+
     /// The printer now, and since when.
     pub fn printer(&self) -> (Printer, When) {
         let busy = self.lock().jobs.iter().any(|j| j.state == JobState::Printing);

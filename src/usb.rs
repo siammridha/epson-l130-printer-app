@@ -81,16 +81,44 @@ pub struct Usb {
     waiting: Box<dyn FnMut(State, Duration) -> bool + Send>,
 }
 
-/// The L130's /dev file, or None when it isn't on USB (or is off).
-pub fn find() -> Option<PathBuf> {
-    fs::read_dir("/sys/bus/usb/devices").ok()?.flatten().find_map(|d| {
-        let read = |name: &str| Some(fs::read_to_string(d.path().join(name)).ok()?.trim().to_string());
-        if read("idVendor")? != VENDOR || read("idProduct")? != PRODUCT {
-            return None;
-        }
-        let number = |name| read(name)?.parse::<u32>().ok();
-        Some(format!("/dev/bus/usb/{:03}/{:03}", number("busnum")?, number("devnum")?).into())
+/// The L130's folder in /sys, or None when it isn't on USB (or is off).
+fn device() -> Option<PathBuf> {
+    fs::read_dir("/sys/bus/usb/devices").ok()?.flatten().map(|d| d.path()).find(|d| {
+        let is = |name, value| read(d, name).is_some_and(|v| v == value);
+        is("idVendor", VENDOR) && is("idProduct", PRODUCT)
     })
+}
+
+fn read(device: &Path, name: &str) -> Option<String> {
+    Some(fs::read_to_string(device.join(name)).ok()?.trim().to_string())
+}
+
+/// The L130's /dev file.
+pub fn find() -> Option<PathBuf> {
+    let d = device()?;
+    let number = |name| read(&d, name)?.parse::<u32>().ok();
+    Some(format!("/dev/bus/usb/{:03}/{:03}", number("busnum")?, number("devnum")?).into())
+}
+
+/// The serial number and the USB speed in Mbit/s.
+pub fn details() -> Option<(String, String)> {
+    let d = device()?;
+    Some((serial(&read(&d, "serial")?), read(&d, "speed")?))
+}
+
+/// The L130 gives the first 8 characters of its serial number in hex, then the last 2 as
+/// they are. (Its status answer, "@BDC ST2" field 0x40, has the same number as text.)
+fn serial(usb: &str) -> String {
+    let decode = || {
+        let (hex, end) = usb.split_at_checked(16).filter(|(_, end)| end.len() == 2)?;
+        let mut text = String::new();
+        for i in (0..16).step_by(2) {
+            let c = u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?;
+            text.push(c.is_ascii_alphanumeric().then_some(c as char)?);
+        }
+        Some(text + end)
+    };
+    decode().unwrap_or_else(|| usb.to_string())
 }
 
 impl Usb {
@@ -227,5 +255,17 @@ impl Drop for Usb {
     fn drop(&mut self) {
         let mut interface = INTERFACE;
         let _ = self.call(RELEASE, &mut interface);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_number() {
+        assert_eq!(serial("4142434431323334567"), "4142434431323334567");
+        assert_eq!(serial("414243443132333456"), "ABCD123456");
+        assert_eq!(serial("0042434431323334ab"), "0042434431323334ab");
     }
 }

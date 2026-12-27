@@ -55,6 +55,7 @@ fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         415 => "Unsupported Media Type",
         417 => "Expectation Failed",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }

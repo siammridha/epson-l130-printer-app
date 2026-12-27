@@ -115,6 +115,8 @@ pub struct App {
     pub uuid: String,
     /// The port in the addresses of the web page.
     pub web_port: u16,
+    /// The socket of the system's "Network" page.
+    pub network: Option<String>,
 }
 
 /// Status, a message for people, and groups for the answer.

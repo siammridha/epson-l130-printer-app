@@ -3,6 +3,7 @@
 mod gutenprint;
 mod http;
 mod ipp;
+mod network;
 mod printer;
 mod queue;
 mod raster;
@@ -36,7 +37,7 @@ fn log_line(text: String) {
     }
 }
 
-const USAGE: &str = "usage: l130-app serve <port> <job folder> <printer name> <uuid> [web=<port>] [out=<folder>]
+const USAGE: &str = "usage: l130-app serve <port> <job folder> <printer name> <uuid> [web=<port>] [out=<folder>] [network=<socket>]
        l130-app render <file.urf> <quality> <media> <image> color|gray";
 
 fn main() {
@@ -65,16 +66,19 @@ fn serve(port: &str, dir: &str, name: &str, uuid: &str, more: &[&str]) -> io::Re
     let port = number(port)?;
     let mut web_port = port;
     let mut target = queue::Target::Usb;
+    let mut network = None;
     for arg in more {
         match arg.split_once('=') {
             Some(("web", p)) => web_port = number(p)?,
             // For tests: files instead of the printer.
             Some(("out", folder)) => target = queue::Target::Folder(folder.into()),
+            // The system answers /network/... (network.rs).
+            Some(("network", socket)) => network = Some(socket.to_string()),
             _ => return Err(io::Error::other(format!("unknown argument: {arg}"))),
         }
     }
     let queue = queue::Queue::open(dir.into(), target)?;
-    let app = printer::App { queue, name: name.into(), uuid: uuid.into(), web_port };
+    let app = printer::App { queue, name: name.into(), uuid: uuid.into(), web_port, network };
     let handler: Arc<http::Handler> = Arc::new(move |request, body| web::handle(&app, request, body));
     if web_port != port {
         let web = http::listen(web_port)?;
