@@ -11,6 +11,7 @@ It runs on Linux. We use it on an Orange Pi Zero 3, in the image built by
 |---|---|
 | `src/` | The program, `l130-app` |
 | `a4-test.pdf` | Test page: sizes and margins |
+| `docs/diy-printer.md` | Plan for a DIY ink printer (an idea, not started) |
 
 # How to use it
 
