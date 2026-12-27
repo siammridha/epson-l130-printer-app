@@ -3,6 +3,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,9 +74,40 @@ fn allowed(ip: IpAddr) -> bool {
     }
 }
 
+/// With SO_REUSEPORT, another program can take the same port on one address
+/// (the system's Wi-Fi setup page). std can't set it before bind.
 pub fn listen(port: u16) -> io::Result<TcpListener> {
-    TcpListener::bind(("0.0.0.0", port))
+    let check = |r: i32| if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) };
+    // struct sockaddr_in: family, port, address 0.0.0.0, padding.
+    let mut addr = [0u8; 16];
+    addr[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+    addr[2..4].copy_from_slice(&port.to_be_bytes());
+    unsafe {
+        let fd = check(socket(AF_INET.into(), SOCK_STREAM | SOCK_CLOEXEC, 0))?;
+        let listener = TcpListener::from_raw_fd(fd);
+        for option in [SO_REUSEADDR, SO_REUSEPORT] {
+            check(setsockopt(fd, SOL_SOCKET, option, &1, 4))?;
+        }
+        check(bind(fd, addr.as_ptr(), 16))?;
+        check(c_listen(fd, 128))?;
+        Ok(listener)
+    }
 }
+
+extern "C" {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+    #[link_name = "listen"]
+    fn c_listen(fd: i32, backlog: i32) -> i32;
+}
+
+const AF_INET: u16 = 2;
+const SOCK_STREAM: i32 = 1;
+const SOCK_CLOEXEC: i32 = 0o2000000;
+const SOL_SOCKET: i32 = 1;
+const SO_REUSEADDR: i32 = 2;
+const SO_REUSEPORT: i32 = 15;
 
 pub fn serve(listener: TcpListener, handler: Arc<Handler>) -> io::Result<()> {
     let port = listener.local_addr()?.port();
