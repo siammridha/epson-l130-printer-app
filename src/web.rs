@@ -30,14 +30,13 @@ pub fn handle(app: &App, request: &Request, body: &mut dyn Read) -> Response {
             Response::new(200, "image/png", *include_bytes!("icon.png"))
         }
         ("GET" | "HEAD", "/en.strings") => Response::new(200, "text/strings", printer::strings()),
-        ("GET" | "HEAD", "/") => page(app, 200, ""),
-        ("GET" | "HEAD", "/sent/nozzles") => page(app, 200, "Nozzle check: sent to the printer."),
-        ("GET" | "HEAD", "/sent/clean") => page(app, 200, "Head cleaning: sent to the printer."),
+        ("GET" | "HEAD", "/") => page(app),
         ("POST", _) if !own_page(request) => Response::error(403),
         ("GET" | "HEAD" | "POST", p) if app.network.is_some() && p.starts_with("/network/") => {
             network::page(app, request, &p["/network".len()..], body)
         }
-        ("POST", "/") => button(app, body),
+        ("POST", "/api/nozzles") => button(app, "Nozzle check", NOZZLES, 30),
+        ("POST", "/api/clean") => button(app, "Head cleaning", CLEAN, 120),
         ("GET" | "HEAD" | "POST", _) => Response::error(404),
         ("OPTIONS", _) => {
             let mut r = Response::new(200, "text/plain", "");
@@ -55,24 +54,18 @@ fn own_page(request: &Request) -> bool {
     request.header("origin").is_none_or(|o| Some(o) == own.as_deref())
 }
 
-fn button(app: &App, body: &mut dyn Read) -> Response {
-    let mut form = Vec::new();
-    if body.take(4096).read_to_end(&mut form).is_err() {
-        return Response::error(400);
-    }
-    let (name, command, seconds, sent_page) = match field(&form, "do").as_slice() {
-        b"nozzles" => ("Nozzle check", NOZZLES, 30, "/sent/nozzles"),
-        b"clean" => ("Head cleaning", CLEAN, 120, "/sent/clean"),
-        _ => return Response::error(400),
-    };
+/// The answer is a text for the page. `seconds`: how long the printer needs.
+/// Only the page's script sends this, so loading a page again never does.
+fn button(app: &App, name: &str, command: &[u8], seconds: u64) -> Response {
+    let answer = |status, text: &str| Response::new(status, "text/plain", text);
     if app.queue.printer().0 != Printer::Fine {
-        return page(app, 200, "Not sent: the printer is not ready.");
+        return answer(409, "Not sent: the printer is not ready.");
     }
     // Held until the job is in the queue: two clicks at once give one job.
     let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = |j: &Job| matches!(j.work, Work::Raw) && !j.state.finished();
     if busy.is_some_and(|t| Instant::now() < t) || app.queue.jobs().iter().any(waiting) {
-        return page(app, 200, "Already sent. Wait until the printer is done, then try again.");
+        return answer(409, "Already sent. Wait until the printer is done, then try again.");
     }
     let bytes = [START, command, END].concat();
     let sent = app
@@ -80,39 +73,13 @@ fn button(app: &App, body: &mut dyn Read) -> Response {
         .create(name, "", Work::Raw)
         .and_then(|job| app.queue.receive(job.id, &mut bytes.as_slice()));
     match sent {
-        // Another page, so that a reload does not press the button again.
         Ok(()) => {
             *busy = Some(Instant::now() + Duration::from_secs(seconds));
             crate::log!("web page: {name}");
-            let mut r = Response::new(303, "text/plain", "");
-            r.headers.push(("Location", sent_page.into()));
-            r
+            answer(200, &format!("{name}: sent to the printer."))
         }
-        Err(_) => page(app, 200, &format!("{name}: could not be sent.")),
+        Err(_) => answer(500, &format!("{name}: could not be sent.")),
     }
-}
-
-/// One field of a form (application/x-www-form-urlencoded).
-fn field(form: &[u8], name: &str) -> Vec<u8> {
-    let value = form
-        .split(|c| *c == b'&')
-        .find_map(|f| f.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
-        .unwrap_or(b"");
-    let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < value.len() {
-        match (value[i], hex(value.get(i + 1)), hex(value.get(i + 2))) {
-            (b'%', Some(a), Some(b)) => {
-                out.push((a * 16 + b) as u8);
-                i += 2;
-            }
-            (b'+', ..) => out.push(b' '),
-            (c, ..) => out.push(c),
-        }
-        i += 1;
-    }
-    out
 }
 
 /// The same look as the Wi-Fi setup page of the print server's image.
@@ -124,6 +91,8 @@ h1{font-size:1.5em;line-height:1.25;margin:.2em 0}p{color:#9aa5b1;margin:.4em 0 
 .card{background:#161c26;border:1px solid #283142;border-radius:16px;overflow:hidden;margin-bottom:1em}\
 .row{display:flex;align-items:center;gap:.8em;width:100%;padding:.95em 1em;color:inherit;background:none;border:0;font:inherit;text-align:left}\
 .row+.row{border-top:1px solid #283142}button{cursor:pointer}button:hover{background:#1b2330}button:active{background:#222b3a}\
+button:disabled{cursor:default;background:none}button:disabled>*{opacity:.45}@keyframes s{to{transform:rotate(1turn)}}\
+.load::after{content:'';width:1.2em;height:1.2em;border:3px solid #283142;border-top-color:#58a6ff;border-radius:50%;animation:s 1s linear infinite}\
 .name{flex:1}small{display:block;color:#9aa5b1}svg{flex:none;fill:#58a6ff}\
 .head{text-align:center;margin-bottom:1.6em}img{width:150px;height:150px}\
 .pill{display:inline-flex;align-items:center;gap:.5em;margin-top:.5em;padding:.3em .9em;border-radius:99px;background:#161c26;border:1px solid #283142}\
@@ -135,9 +104,19 @@ summary{list-style:none;cursor:pointer}summary::-webkit-details-marker{display:n
 dl{display:grid;grid-template-columns:auto 1fr;gap:.35em 1em;margin:0;padding:.1em 1em 1em 3.3em;font-size:.88em}dt{color:#9aa5b1}dd{margin:0;text-align:right;overflow-wrap:anywhere}";
 const MORE: &str = "<svg class=more width=10 height=14><path d=\"M2 1l6 6-6 6\" fill=none stroke=#7d8896 stroke-width=2 /></svg>";
 
-fn page(app: &App, status: u16, message: &str) -> Response {
+/// The buttons send a request and the page shows the answer, the new state and
+/// the number of jobs. All buttons are off until that is done.
+const SCRIPT: &str = "<script>{let q=s=>document.querySelector(s),n=q('.note'),all=[...document.querySelectorAll('button')],\
+ask=(url,method)=>fetch(url,{method,signal:AbortSignal.timeout(10000)}).then(r=>r.text());\
+all.forEach(b=>b.onclick=()=>{let load=on=>{b.classList.toggle('load',on);all.forEach(x=>x.disabled=on)};\
+n.hidden=true;load(true);ask(b.dataset.api,'POST').catch(()=>'The printer did not answer. Try again.')\
+.then(t=>{n.textContent=t;n.hidden=false;return ask('/','GET')})\
+.then(t=>{let d=new DOMParser().parseFromString(t,'text/html');for(let s of['.pill','#jobs'])q(s).replaceWith(d.querySelector(s))})\
+.catch(()=>0).then(()=>load(false))})}</script>";
+
+fn page(app: &App) -> Response {
     let waiting = app.queue.jobs().iter().filter(|j| !j.state.finished()).count();
-    respond(status, html(app.queue.printer().0, waiting, message, &details(app), network::summary(app)))
+    respond(html(app.queue.printer().0, waiting, &details(app), network::summary(app)))
 }
 
 /// What is known about the printer, for the page.
@@ -165,8 +144,8 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-fn respond(status: u16, html: String) -> Response {
-    let mut r = Response::new(status, "text/html; charset=utf-8", html);
+fn respond(html: String) -> Response {
+    let mut r = Response::new(200, "text/html; charset=utf-8", html);
     r.headers.push(("Cache-Control", "no-store".into()));
     r.headers.push(("X-Frame-Options", "DENY".into()));
     r
@@ -180,18 +159,13 @@ fn frame(body: &str) -> String {
     )
 }
 
-fn html(printer: Printer, waiting: usize, message: &str, details: &str, network: Option<String>) -> String {
+fn html(printer: Printer, waiting: usize, details: &str, network: Option<String>) -> String {
     let (color, state) = match printer {
         Printer::Fine if waiting > 0 => ("#58a6ff", "Printing"),
         Printer::Fine => ("#3fb950", "Ready"),
         Printer::Offline => ("#f85149", "The printer is off or not connected"),
         Printer::NoPaper => ("#d29922", "The printer has no paper"),
         Printer::Error => ("#f85149", "The printer reports an error"),
-    };
-    let note = if message.is_empty() {
-        String::new()
-    } else {
-        format!("<p class=note>{message}</p>")
     };
     let serial = usb::details().map_or(String::new(), |(s, _)| format!("<p>Serial number: {}</p>", escape(&s)));
     let network = network.map_or(String::new(), |summary| format!(
@@ -200,28 +174,15 @@ fn html(printer: Printer, waiting: usize, message: &str, details: &str, network:
     ));
     frame(&format!(
         "<div class=head><img src=/icon.png alt=\"\"><h1>Epson L130</h1>{serial}\
-         <span class=pill><span class=dot style=\"background:{color}\"></span>{state}</span></div>{note}\
-         <div class=card><div class=row><span class=name>Jobs waiting</span><b>{waiting}</b></div></div>\
-         <form class=card method=post action=/>\
-         <button class=row name=do value=nozzles><svg width=24 height=24><path d=\"M3 5h18v2H3zm0 4h7v2H3zm9 0h9v2h-9zM3 13h18v2H3zm0 4h12v2H3zm14 0h4v2h-4z\"/></svg>\
+         <span class=pill><span class=dot style=\"background:{color}\"></span>{state}</span></div><p class=note hidden></p>\
+         <div class=card><div class=row><span class=name>Jobs waiting</span><b id=jobs>{waiting}</b></div></div>\
+         <div class=card>\
+         <button class=row data-api=/api/nozzles><svg width=24 height=24><path d=\"M3 5h18v2H3zm0 4h7v2H3zm9 0h9v2h-9zM3 13h18v2H3zm0 4h12v2H3zm14 0h4v2h-4z\"/></svg>\
          <span class=name>Print nozzle check<small>Shows if any color has gaps</small></span></button>\
-         <button class=row name=do value=clean><svg width=24 height=24><path d=\"M12 2s7 7.6 7 12.5a7 7 0 0 1-14 0C5 9.6 12 2 12 2z\"/></svg>\
-         <span class=name>Clean print head<small>Uses ink. Only when the check has gaps</small></span></button></form>\
+         <button class=row data-api=/api/clean><svg width=24 height=24><path d=\"M12 2s7 7.6 7 12.5a7 7 0 0 1-14 0C5 9.6 12 2 12 2z\"/></svg>\
+         <span class=name>Clean print head<small>Uses ink. Only when the check has gaps</small></span></button></div>\
          <p>Do not turn the printer off while its power light blinks.</p>\
          <div class=card><details><summary class=row><svg width=24 height=24><path d=\"M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 5h2v2h-2zm0 4h2v6h-2z\"/></svg>\
-         <span class=name>Printer details<small>Serial number and more</small></span>{MORE}</summary><dl>{details}</dl></details>{network}</div>"
+         <span class=name>Printer details<small>Serial number and more</small></span>{MORE}</summary><dl>{details}</dl></details>{network}</div>{SCRIPT}"
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_forms() {
-        let form = b"name=a%26b+c%C3%A9%2&do=clean";
-        assert_eq!(field(form, "name"), "a&b c\u{e9}%2".as_bytes());
-        assert_eq!(field(form, "do"), b"clean");
-        assert_eq!(field(form, "word"), b"");
-    }
 }

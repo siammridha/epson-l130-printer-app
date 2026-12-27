@@ -132,7 +132,7 @@ right, and cut off there. What we checked:
 
 - **Epson's user guide** never mentions borderless for the L130. It gives a
   margin of 3 mm.
-- **Epson's Windows driver** (`L130_STD_WW_212000_W64.exe`, unpacked and read)
+- **Epson's Windows driver** (`epson/L130_STD_WW_212000_W64.exe`, unpacked and read)
   has no borderless setting for the L130. Its A4 margin value is 30, which we
   read as 3.0 mm. Its position offsets are 0.
 - **The old print server** had a paper size called "A4 borderless", but the
